@@ -56,13 +56,21 @@ def main():
     from fastapi.testclient import TestClient
 
     from openjiuwentools.infer_router.api import server
-    from openjiuwentools.infer_router.config.config import create_settings
+    from openjiuwentools.infer_router.config.config import create_settings, settings
     from openjiuwentools.infer_router.schemas.agent_hints import WorkerInfo, WorkerType
+
+    # Load the model's real tokenizer instead of the default character-ordinal
+    # fallback (which inflates token counts ~5x and stalls the router's event
+    # loop). The Preprocessor reads the global settings proxy at startup, so set
+    # the flag there; with no local dir the manager resolves the bare model id
+    # and loads it from the HF cache. Public config knob -- no internals touched.
+    settings.tokenizer_load_from_file = True
 
     cfg = create_settings()
     cfg.enable_auth = False
     cfg.kv_cache_enable_radix_tree = True
     cfg.kv_event_mode = "inner_event"
+    cfg.tokenizer_load_from_file = True
     app = server.create_app(cfg)
 
     tok = AutoTokenizer.from_pretrained(MODEL)
@@ -101,15 +109,6 @@ def main():
     rows = []
     outf = open(args.out, "w")
     with TestClient(app) as client:
-        # Inject the REAL tokenizer into the router. By default the router's
-        # TokenizerManager does NOT load a tokenizer (load_from_file=False) and
-        # falls back to byte-level tokenization, which inflates a 32K-token prompt
-        # to ~167K "tokens" and stalls the single-threaded event loop for tens of
-        # seconds on the router's per-request bookkeeping. preprocessor is created
-        # during lifespan startup, so patch it after entering the context.
-        tm = server.preprocessor.tokenizer_manager
-        tm._load_from_file = True
-        tm._tokenizers[MODEL] = tok
         for i in range(args.trials):
             nonce = uuid.uuid4().hex[:8]
             a_text = make_text(tok, f"A-{nonce}", args.prefix_tokens)
