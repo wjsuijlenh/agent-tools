@@ -18,11 +18,18 @@ on 8001/8002 (see the A1 PR's benchmarks/RESULTS.md for launch commands).
 """
 
 import os
+import sys
 import time
 import uuid
 
 import httpx
+from loguru import logger
 from transformers import AutoTokenizer
+
+# This benchmark reports results through loguru (a logging tool) rather than
+# print(); a bare "{message}" sink keeps the output as a plain results table.
+logger.remove()
+logger.add(sys.stdout, format="{message}", level="INFO")
 
 MODEL = "Qwen/Qwen2.5-7B-Instruct"
 W1_URL, W2_URL = "http://127.0.0.1:8001", "http://127.0.0.1:8002"
@@ -75,7 +82,10 @@ def main():
     w1, w2 = mkw("w1", W1_URL, "g1"), mkw("w2", W2_URL, "g2")
 
     # Ground-truth index: w1 holds prefix A (=> the agent turn B belongs on w1).
-    server.kvcache_manager.find_matches = lambda token_ids, model, *a, **k: {"w1": len(token_ids)}
+    def find_matches_stub(token_ids, model, *a, **k):
+        return {"w1": len(token_ids)}
+
+    server.kvcache_manager.find_matches = find_matches_stub
 
     chosen = []
     real_route = server.router.route_to_workers
@@ -95,7 +105,7 @@ def main():
         server.worker_manager.add_to_group(w2)
 
         # Warm w1's real vLLM cache with prefix A (route directly to 8001).
-        print("warming w1 (8001) with prefix A...")
+        logger.info("warming w1 (8001) with prefix A...")
         raw.post(f"{W1_URL}/v1/completions",
                  json={"model": MODEL, "prompt": a_text, "max_tokens": 1, "temperature": 0.0},
                  timeout=600.0).raise_for_status()
@@ -112,13 +122,15 @@ def main():
         miss = ttft_ms(W2_URL, b_text, raw)
 
     served = chosen[-1] if chosen else "?"
-    print("\n=== A3: affinity-decisive routing (real router + real vLLM, A100) ===")
-    print(f"  prefix/new tokens        : {PREFIX_TOKENS} / {NEW_TOKENS}")
-    print(f"  router routed B to       : {served}   ({'cache-holder w1 -> HIT' if served == 'w1' else 'NOT the cache holder!'})")
-    print(f"  B latency via router     : {dt_router / 1000:.3f} s  (routed to {served})")
-    print(f"  B TTFT on COLD w2 (ref)  : {miss / 1000:.3f} s  (the miss A3 avoids)")
+    verdict = "cache-holder w1 -> HIT" if served == "w1" else "NOT the cache holder!"
+    logger.info("\n=== A3: affinity-decisive routing (real router + real vLLM, A100) ===")
+    logger.info(f"  prefix/new tokens        : {PREFIX_TOKENS} / {NEW_TOKENS}")
+    logger.info(f"  router routed B to       : {served}   ({verdict})")
+    logger.info(f"  B latency via router     : {dt_router / 1000:.3f} s  (routed to {served})")
+    logger.info(f"  B TTFT on COLD w2 (ref)  : {miss / 1000:.3f} s  (the miss A3 avoids)")
     if served == "w1":
-        print(f"  => A3 routes to the cached worker; avoided ~{miss / max(dt_router, 1):.1f}x slower cold path.")
+        speedup = miss / max(dt_router, 1)
+        logger.info(f"  => A3 routes to the cached worker; avoided ~{speedup:.1f}x slower cold path.")
 
 
 if __name__ == "__main__":
