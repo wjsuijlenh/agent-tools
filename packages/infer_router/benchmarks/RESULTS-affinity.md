@@ -2,8 +2,7 @@
 
 This documents the affinity-decisive fix (dossier A3) end-to-end. It is the
 companion to the deterministic unit test `tests/unit/test_cache_affinity_routing.py`
-(which proves the routing decision without a GPU) and to the A1 PR's
-`RESULTS.md` (which measured what a cache miss costs: 5.6–16× TTFT).
+(which proves the routing decision without a GPU).
 
 ## The defect
 
@@ -21,28 +20,43 @@ could lose to a cache-cold worker.
 2. `select_worker`: when exactly one worker is the clear cache-overlap winner,
    select **that** worker (not the global max-score worker).
 
-## Measured behaviour — real router + real vLLM (A100, Qwen2.5-7B, 2 workers)
+## Measured behaviour — end-to-end, real router + real vLLM
 
-`benchmarks/measure_affinity_routing.py` warms worker w1 with a prefix A, then
-sends the agent turn B (= A + new) through the **real router** and reports which
-worker it chose. (find_matches is stubbed to ground truth — w1 holds A; the router
-decision and vLLM prefill are real. Prefix sized to the workers' 8K context here;
-the ratio grows with prefix size per the A1 sweep.)
+`benchmarks/measure_a3_e2e.py` runs the same agent-turn workload through the
+**real router** on `dev` vs this branch, 15 independent trials each. Every trial
+warms worker w1 with a fresh ~30K-token prefix A, then sends the follow-up turn
+B (= A + 2K new) through the router and times the client-observed TTFT and which
+worker served it. (The KV-overlap lookup `find_matches` is stubbed to ground
+truth — w1 holds A; the router *decision* and the real vLLM prefill are what we
+measure.) Because this branch is `dev` + A3 only, the delta is purely A3.
 
-| | `dev` (before) | fixed (after) |
+Setup: 1×A100 80GB, Qwen2.5-7B-Instruct, two vLLM workers at `--max-model-len
+32768 --enable-prefix-caching --enforce-eager`, prefix 30K / new 2K.
+
+| Metric | `dev` (before) | fixed (after) |
 |---|---|---|
-| worker chosen for B (3 runs) | **w1, w2, w1** — non-deterministic; misses the cache ~1/3 of the time | **w1 every time** — always the cache holder |
-| B latency via router (hit path) | — | **0.264 s** |
-| B on cold worker w2 (miss ref) | 0.566 s | 0.566 s |
+| Follow-up routed to the cache holder | 7/15 (47%) | **15/15 (100%)** |
+| Cache-miss rate | **53%** | **0%** |
+| Mean end-to-end TTFT | 1.98 s | **0.47 s** — **4.3× faster** |
+| Median end-to-end TTFT | 3.29 s | **0.47 s** |
+| Max TTFT (tail) | 3.34 s | **0.48 s** |
+| Per-request cost: HIT vs MISS | 0.46 s vs 3.31 s (**7.2×**) | — |
 
-`dev` routing is a coin-flip driven by LinTS noise; the fix makes cache overlap
-decisive, so the served request is routed to the worker that already holds its
-prefix. The deterministic unit test pins this: with a clear overlap lead the fixed
+`dev` routing is a coin-flip driven by LinTS noise (misses the cache ~half the
+time); the fix makes cache overlap decisive, so the follow-up is routed to the
+worker that already holds its prefix **every time**. A miss re-prefills the whole
+30K-token prompt (~3.3 s); a hit prefills only the ~2K new tokens (~0.46 s). The
+deterministic unit test pins the decision: with a clear overlap lead the fixed
 selector returns the overlap worker on 25/25 trials (fails on `dev`).
+
+Note on running the benchmark: the router's `TokenizerManager` defaults to a
+character-ordinal fallback (`tokenizer_load_from_file=False`); the harness injects
+the real tokenizer so token counts are correct. Without that, the fallback
+inflates the token count ~5× and can distort router bookkeeping (tracked
+separately as a router defect).
 
 ## Why this matters together with A1
 
 A1 (separate PR) ensures the router routes for the request it actually serves;
 A3 (this) ensures that intent lands on the cache-holding worker. Only with both
-does the 5.6–16× cache-hit TTFT benefit measured in the A1 PR's `RESULTS.md`
-actually get realized at runtime.
+is the cache-hit TTFT benefit realized at runtime.
