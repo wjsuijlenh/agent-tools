@@ -1,5 +1,8 @@
-"""Pure-A3 end-to-end: run the SAME agent-turn workload through the REAL router
-and measure the client-observed TTFT, once per branch (dev vs the A3 fix).
+"""End-to-end reproduction for openJiuwen-ai/agent-tools PR #2
+(fix(infer_router): make KV-cache overlap decisive in worker selection).
+
+Runs the SAME agent-turn workload through the REAL router and measures the
+client-observed TTFT, once per branch (`dev` vs the PR branch).
 
 Each trial is an independent conversation:
   1. fresh nonce -> prefix A (~PREFIX tok) + new tail (B = A + new, <= 32768 tok);
@@ -9,12 +12,14 @@ Each trial is an independent conversation:
      and record which worker the router chose.
 w2 is never warmed with A, and each trial uses a unique nonce, so w2 is genuinely
 cold for the measured request. On `dev` the router may misroute B to the cold w2
-(cache miss); on the fix it always lands on w1 (hit). The per-branch TTFT
-distribution is the pure-A3 effect (PR #2 branch = dev + A3 only).
+(cache miss); on the PR branch it always lands on w1 (hit). Since the PR branch is
+`dev` plus this routing change only, the per-branch TTFT distribution isolates its
+effect.
 
-Run once per branch (editable install reflects the checked-out tree):
-  python measure_a3_e2e.py --label dev --trials 15 --out dev.jsonl
-  python measure_a3_e2e.py --label fix --trials 15 --out fix.jsonl
+Requires two local vLLM workers (ports 8001/8002) and an editable install of the
+checked-out tree. Run once per branch:
+  python measure_cache_affinity_e2e.py --label dev --trials 15 --out dev.jsonl
+  python measure_cache_affinity_e2e.py --label fix --trials 15 --out fix.jsonl
 """
 
 import argparse

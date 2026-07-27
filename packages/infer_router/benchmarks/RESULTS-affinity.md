@@ -1,8 +1,11 @@
-# A3 — making KV-cache affinity decisive in routing
+# Making KV-cache affinity decisive in routing — end-to-end results
 
-This documents the affinity-decisive fix (dossier A3) end-to-end. It is the
-companion to the deterministic unit test `tests/unit/test_cache_affinity_routing.py`
-(which proves the routing decision without a GPU).
+Reproduction material for [openJiuwen-ai/agent-tools#2](https://github.com/openJiuwen-ai/agent-tools/pull/2)
+(`fix(infer_router): make KV-cache overlap decisive in worker selection`).
+
+This is the GPU-backed companion to the deterministic unit test
+`tests/unit/test_cache_affinity_routing.py`, which ships in that PR and pins the
+routing decision without a GPU.
 
 ## The defect
 
@@ -22,13 +25,14 @@ could lose to a cache-cold worker.
 
 ## Measured behaviour — end-to-end, real router + real vLLM
 
-`benchmarks/measure_a3_e2e.py` runs the same agent-turn workload through the
-**real router** on `dev` vs this branch, 15 independent trials each. Every trial
-warms worker w1 with a fresh ~30K-token prefix A, then sends the follow-up turn
-B (= A + 2K new) through the router and times the client-observed TTFT and which
-worker served it. (The KV-overlap lookup `find_matches` is stubbed to ground
-truth — w1 holds A; the router *decision* and the real vLLM prefill are what we
-measure.) Because this branch is `dev` + A3 only, the delta is purely A3.
+`measure_cache_affinity_e2e.py` runs the same agent-turn workload
+through the **real router** on `dev` vs the PR branch, 15 independent trials each.
+Every trial warms worker w1 with a fresh ~30K-token prefix A, then sends the
+follow-up turn B (= A + 2K new) through the router and times the client-observed
+TTFT and which worker served it. (The KV-overlap lookup `find_matches` is stubbed
+to ground truth — w1 holds A; the router *decision* and the real vLLM prefill are
+what we measure.) The PR branch is `dev` plus this change only, so the delta
+isolates it.
 
 Setup: 1×A100 80GB, Qwen2.5-7B-Instruct, two vLLM workers at `--max-model-len
 32768 --enable-prefix-caching --enforce-eager`, prefix 30K / new 2K.
@@ -49,14 +53,20 @@ worker that already holds its prefix **every time**. A miss re-prefills the whol
 deterministic unit test pins the decision: with a clear overlap lead the fixed
 selector returns the overlap worker on 25/25 trials (fails on `dev`).
 
-Note on running the benchmark: the router's `TokenizerManager` defaults to a
-character-ordinal fallback (`tokenizer_load_from_file=False`); the harness injects
-the real tokenizer so token counts are correct. Without that, the fallback
-inflates the token count ~5× and can distort router bookkeeping (tracked
-separately as a router defect).
+## Notes on running it
 
-## Why this matters together with A1
+- **Tokenizer.** The router's `TokenizerManager` defaults to a character-ordinal
+  fallback (`tokenizer_load_from_file=False`); the harness enables the real
+  tokenizer through that public config knob so token counts are correct. Without
+  it, the fallback inflates the token count ~5× and can distort router
+  bookkeeping — a separate issue from the routing change measured here.
+- **Two co-resident vLLM workers on one GPU** must be launched **sequentially**
+  (w1 fully up, then w2); a parallel launch races on kernel compilation and the
+  second engine's memory budget shrinks.
 
-A1 (separate PR) ensures the router routes for the request it actually serves;
-A3 (this) ensures that intent lands on the cache-holding worker. Only with both
-is the cache-hit TTFT benefit realized at runtime.
+## Relationship to PR #1
+
+[PR #1](https://github.com/openJiuwen-ai/agent-tools/pull/1) ensures the router
+routes for the request it actually serves; this PR ensures that intent lands on
+the cache-holding worker. Only with both is the cache-hit TTFT benefit realized
+at runtime. They are independent changes.
